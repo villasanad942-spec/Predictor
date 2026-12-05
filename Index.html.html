@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Matchday Predictor</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#15181d;--mut:#667080;--acc:#0b7a4b;--line:#e2e5ea}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#191d24;--ink:#eef0f3;--mut:#98a2b3;--acc:#3ecf8e;--line:#2a303a}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:12px}h1{font-size:20px;margin:4px 0 10px}h3{font-size:14px;margin:14px 0 4px}
+nav{display:flex;gap:6px;overflow-x:auto;padding-bottom:8px}
+button,select{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:20px;padding:7px 14px;white-space:nowrap}
+button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
+.row{display:flex;justify-content:space-between;gap:8px}.row b{font-size:17px}.mut{color:var(--mut);font-size:13px}
+.pick{color:var(--acc);font-weight:600;margin:6px 0}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:4px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}
+</style></head><body><main>
+<h1>Matchday Predictor</h1>
+<nav id="tabs"></nav><select id="when"></select>
+<p id="status" class="mut"></p><div id="list"></div>
+<p class="mut">Estimates from past results, not guarantees. Data: ESPN (unofficial feed) and Open-Meteo.</p>
+</main>
+<script>
+const L={nfl:{n:'NFL',p:'football/nfl',fb:1,sd:13.5},cfb:{n:'College FB',p:'football/college-football',fb:1,sd:16,q:'&groups=80'},
+epl:{n:'Premier League',p:'soccer/eng.1'},esp:{n:'La Liga',p:'soccer/esp.1'},mex:{n:'Liga MX',p:'soccer/mex.1'}};
+const DAY=864e5,cache={},sums={};let cur='nfl';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:0;
+async function get(u){const r=await fetch(u);if(!r.ok)throw Error(r.status);return r.json()}
+const ymd=d=>d.toISOString().slice(0,10).replace(/-/g,'');
+const base=k=>'https://site.api.espn.com/apis/site/v2/sports/'+L[k].p;
+
+function parse(e){const c=e.competitions?.[0];if(!c)return null;
+ const side=h=>{const t=c.competitors.find(x=>x.homeAway===h);return t&&{id:String(t.team.id),name:t.team.displayName,score:Number(t.score?.value??t.score)}};
+ const home=side('home'),away=side('away');if(!home||!away||e.season?.type===1)return null;
+ const s=(c.status||e.status).type;
+ return {id:e.id,date:new Date(e.date),home,away,done:s.state==='post'&&s.completed!==false,pre:s.state==='pre',neutral:!!c.neutralSite,week:e.week?.number,venue:c.venue||{}}}
+
+async function load(k){if(cache[k])return cache[k];
+ const now=Date.now(),ranges=[];for(let t=now-760*DAY;t<now+21*DAY;t+=31*DAY)ranges.push(ymd(new Date(t))+'-'+ymd(new Date(Math.min(t+30*DAY,now+21*DAY))));
+ const map=new Map();let fail=0,i=0;
+ await Promise.all([0,1,2,3].map(async()=>{while(i<ranges.length){const r=ranges[i++];
+  try{const j=await get(base(k)+'/scoreboard?limit=1000&dates='+r+(L[k].q||''));(j.events||[]).forEach(e=>{const g=parse(e);if(g)map.set(g.id,g)})}catch{fail++}}}));
+ if(!map.size)throw Error('no data');
+ const games=[...map.values()].sort((a,b)=>a.date-b.date);
+ return cache[k]={games,fail,total:ranges.length}}
+
+// Opponent-adjusted ratings, recent games weighted more
+function fit(games,fb,asOf){
+ const g=games.filter(x=>x.done&&x.date<asOf&&isFinite(x.home.score)&&isFinite(x.away.score));
+ const w=g.map(x=>Math.pow(.5,(asOf-x.date)/DAY/(fb?150:180)));
+ const sw=w.reduce((a,b)=>a+b,0)||1,mean=f=>g.reduce((a,x,i)=>a+w[i]*f(x),0)/sw;
+ const mh=g.length?mean(x=>x.home.score):(fb?24:1.5),ma=g.length?mean(x=>x.away.score):(fb?22:1.2),mu=(mh+ma)/2;
+ const nn=g.filter(x=>!x.neutral),hfa=nn.length>50?Math.max(0,Math.min(4,avg(nn.map(x=>x.home.score-x.away.score)))):2;
+ const count={};g.forEach(x=>[x.home.id,x.away.id].forEach(t=>count[t]=(count[t]||0)+1));
+ // teams with very few games (e.g. lower-division opponents) get a weaker starting point
+ const prior=t=>(count[t]||0)<4?1:0;
+ let O={},D={};const off=t=>O[t]??(fb?-7*prior(t):1),def=t=>D[t]??(fb?7*prior(t):1);
+ const lg=(x,h)=>x.neutral?mu:(h?mh:ma);
+ for(let it=0;it<15;it++){const a={},b={};
+  const add=(o,t,n,d)=>{o[t]??=[0,0];o[t][0]+=n;o[t][1]+=d};
+  g.forEach((x,i)=>{for(const h of [true,false]){const s=h?x.home:x.away,p=h?x.away:x.home;
+   if(fb){const adj=x.neutral?0:(h?hfa:-hfa)/2;add(a,s.id,w[i]*(s.score-mu-def(p.id)-adj),w[i]);add(b,p.id,w[i]*(s.score-mu-off(s.id)-adj),w[i])}
+   else{add(a,s.id,w[i]*s.score,w[i]*lg(x,h)*def(p.id));add(b,p.id,w[i]*s.score,w[i]*lg(x,h)*off(s.id))}}});
+  const solve=(o,sign)=>Object.fromEntries(Object.entries(o).map(([t,[n,d]])=>{const K=fb?2.5:4;
+   return [t,fb?(n+K*sign*7*prior(t))/(d+K):(n+K)/(d+K)]}));
+  O=solve(a,-1);D=solve(b,1)}
+ const raw=x=>[true,false].map(h=>{const s=h?x.home:x.away,p=h?x.away:x.home;
+  return fb?mu+off(s.id)+def(p.id)+(x.neutral?0:(h?hfa:-hfa)/2):lg(x,h)*off(s.id)*def(p.id)});
+ return {g,raw,count,hfa}}
+
+function weatherAdj(p,wx,fb){if(!wx)return p;
+ return p.map(v=>{if(fb){v-=Math.min(5,Math.max(0,wx.wind-12)*.25);if(wx.rain>.5)v-=1.5;if(wx.temp<20)v-=1}
+  else{if(wx.wind>20)v*=.93;if(wx.rain>1)v*=.95;if(wx.temp>88)v*=.95}return v})}
+
+function predict(m,x,fb,sd,wx){
+ let p=m.raw(x);
+ // head to head: how each side has beaten or missed the model against this opponent
+ const h2h=m.g.filter(y=>[y.home.id,y.away.id].sort().join()===[x.home.id,x.away.id].sort().join()).slice(-6);
+ if(h2h.length){const res=[x.home.id,x.away.id].map((t,i)=>avg(h2h.map(y=>{const r=m.raw(y),h=y.home.id===t;return (h?y.home:y.away).score-r[h?0:1]})));
+  const k=.5*h2h.length/(h2h.length+4);p=p.map((v,i)=>v+k*res[i])}
+ p=weatherAdj(p,wx,fb).map(v=>Math.max(fb?3:.15,v));
+ const out={pts:p,h2h,thin:(m.count[x.home.id]||0)<5||(m.count[x.away.id]||0)<5};
+ if(fb){const z=(p[0]-p[1])/sd,t=1/(1+.2316419*Math.abs(z)),q=.39894228*Math.exp(-z*z/2)*t*(.31938153+t*(-.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));
+  out.ph=z>0?1-q:q;out.pa=1-out.ph;out.pd=0;
+  let s=p.map(Math.round);if(s[0]===s[1])s[p[0]>=p[1]?0:1]+=3;out.score=s}
+ else{const pm=l=>{const a=[Math.exp(-l)];for(let i=1;i<11;i++)a[i]=a[i-1]*l/i;return a},H=pm(p[0]),A=pm(p[1]);
+  let h=0,d=0,a=0,o=0,b=0,best=0,tot=0;H.forEach((u,i)=>A.forEach((v,j)=>{const q=u*v;tot+=q;if(i>j)h+=q;else if(i<j)a+=q;else d+=q;if(i+j>2)o+=q;if(i&&j)b+=q;if(q>best){best=q;out.score=[i,j]}}));
+  Object.assign(out,{ph:h/tot,pd:d/tot,pa:a/tot,over:o/tot,btts:b/tot})}
+ return out}
+
+// Replays the last 60 days using only games played before each week
+function backtest(games,fb,sd){const now=Date.now();let n=0,ok=0,err=0;
+ for(let t=now-60*DAY;t<now;t+=7*DAY){const m=fit(games,fb,new Date(t));if(m.g.length<50)continue;
+  games.filter(x=>x.done&&x.date>=t&&x.date<t+7*DAY).forEach(x=>{const r=predict(m,x,fb,sd);
+   const pick=r.pd>Math.max(r.ph,r.pa)?0:r.ph>r.pa?1:-1;n++;ok+=pick===Math.sign(x.home.score-x.away.score);err+=Math.abs(r.pts[0]+r.pts[1]-x.home.score-x.away.score)})}
+ return n?{n,pct:Math.round(100*ok/n),err:(err/n).toFixed(1)}:null}
+
+const US={AL:'Alabama',AK:'Alaska',AZ:'Arizona',AR:'Arkansas',CA:'California',CO:'Colorado',CT:'Connecticut',DE:'Delaware',FL:'Florida',GA:'Georgia',HI:'Hawaii',ID:'Idaho',IL:'Illinois',IN:'Indiana',IA:'Iowa',KS:'Kansas',KY:'Kentucky',LA:'Louisiana',ME:'Maine',MD:'Maryland',MA:'Massachusetts',MI:'Michigan',MN:'Minnesota',MS:'Mississippi',MO:'Missouri',MT:'Montana',NE:'Nebraska',NV:'Nevada',NH:'New Hampshire',NJ:'New Jersey',NM:'New Mexico',NY:'New York',NC:'North Carolina',ND:'North Dakota',OH:'Ohio',OK:'Oklahoma',OR:'Oregon',PA:'Pennsylvania',RI:'Rhode Island',SC:'South Carolina',SD:'South Dakota',TN:'Tennessee',TX:'Texas',UT:'Utah',VT:'Vermont',VA:'Virginia',WA:'Washington',WV:'West Virginia',WI:'Wisconsin',WY:'Wyoming',DC:'District of Columbia'};
+async function weather(x){try{const v=x.venue,a=v.address||{};if(v.indoor||!a.city)return null;
+ const city=a.city.split(',')[0],st=US[a.state||a.city.split(',')[1]?.trim()];
+ const cc={epl:'GB',esp:'ES',mex:'MX',nfl:'US',cfb:'US'}[cur];
+ const j=await get('https://geocoding-api.open-meteo.com/v1/search?count=20&name='+encodeURIComponent(city));
+ const abroad=a.country&&cur==='nfl'&&!/^(USA|US|United States)$/i.test(a.country);
+ const r=(j.results||[]).find(r=>(abroad||r.country_code===cc)&&(!st||r.admin1===st));if(!r)return null;
+ const d=x.date.toISOString().slice(0,10);
+ const f=await get(`https://api.open-meteo.com/v1/forecast?latitude=${r.latitude}&longitude=${r.longitude}&hourly=temperature_2m,precipitation,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=UTC&start_date=${d}&end_date=${d}`);
+ const i=x.date.getUTCHours(),h=f.hourly;if(h.temperature_2m[i]==null)return null;
+ return {temp:h.temperature_2m[i],rain:h.precipitation[i],wind:h.wind_speed_10m[i]}}catch{return null}}
+
+const summary=id=>sums[cur+id]??=get(base(cur)+'/summary?event='+id).catch(e=>{delete sums[cur+id];throw e});
+const num=s=>/^-?\d+(\.\d+)?%?$/.test(String(s).trim())?parseFloat(s):null;
+const table=(head,rows)=>'<div class="scroll"><table><tr>'+head.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('')+'</table></div>';
+
+async function recent(m,team,opp){
+ const mine=m.g.filter(y=>y.home.id===team||y.away.id===team);
+ const pick=[...new Set([...mine.slice(-6),...mine.filter(y=>y.home.id===opp||y.away.id===opp).slice(-2)])].sort((a,b)=>b.date-a.date);
+ const res=await Promise.all(pick.map(g=>summary(g.id).then(s=>({g,s,w:(g.home.id===opp||g.away.id===opp)?1.4:1})).catch(()=>null)));
+ return res.filter(Boolean).map((r,i)=>({...r,w:r.w*Math.pow(.85,i)}))}
+
+function teamStats(games,team){const own={},allowed={};
+ games.forEach(({s,w})=>(s.boxscore?.teams||[]).forEach(t=>{const o=String(t.team.id)===team?own:allowed;
+  (t.statistics||[]).forEach(x=>{const v=num(x.displayValue);if(v==null)return;const k=x.label||x.name;o[k]??=[0,0];o[k][0]+=v*w;o[k][1]+=w})}));
+ const f=o=>Object.fromEntries(Object.entries(o).map(([k,[a,b]])=>[k,a/b]));return {own:f(own),allowed:f(allowed)}}
+
+function footballPlayers(games,team,factor,out){const P={};
+ games.forEach(({s,w},gi)=>(s.boxscore?.players||[]).filter(t=>String(t.team.id)===team).forEach(t=>(t.statistics||[]).forEach(c=>{
+  if(!['passing','rushing','receiving'].includes(c.name))return;
+  (c.athletes||[]).forEach(a=>{const k=c.name+a.athlete.id,p=P[k]??={id:String(a.athlete.id),name:a.athlete.displayName,cat:c.name,w:0,y:0,td:0,rec:0,last:gi};
+   const v=l=>parseFloat(a.stats[c.labels.indexOf(l)])||0;p.w+=w;p.y+=w*v('YDS');p.td+=w*v('TD');p.rec+=w*v('REC');p.last=Math.min(p.last,gi)})})));
+ const f=Math.max(.7,Math.min(1.3,Math.sqrt(factor)));
+ return ['passing','rushing','receiving'].flatMap(cat=>Object.values(P).filter(p=>p.cat===cat&&p.last<2&&!out.has(p.id))
+  .sort((a,b)=>b.y-a.y).slice(0,cat==='passing'?1:cat==='rushing'?2:3)
+  .map(p=>[p.name,cat,Math.round(p.y/p.w*f),(p.td/p.w*f).toFixed(1),cat==='receiving'?(p.rec/p.w*f).toFixed(1):'-']))}
+
+function soccerPlayers(games,team,goals){const P={};let TG=0,TS=0;
+ games.forEach(({s,w},gi)=>(s.rosters||[]).filter(t=>String(t.team.id)===team).forEach(t=>(t.roster||[]).forEach(a=>{
+  if(!(a.starter||a.subbedIn===true||a.subbedIn?.didSub))return;
+  const v=n=>Number(a.stats?.find(x=>x.name===n)?.value)||0,p=P[a.athlete.id]??={name:a.athlete.displayName,w:0,g:0,a:0,s:0,t:0,last:gi};
+  p.w+=w;p.g+=w*v('totalGoals');p.a+=w*v('goalAssists');p.s+=w*v('totalShots');p.t+=w*v('shotsOnTarget');TG+=w*v('totalGoals');TS+=w*v('totalShots');p.last=Math.min(p.last,gi)})));
+ const W=games.reduce((a,g)=>a+g.w,0)||1;
+ return Object.values(P).filter(p=>p.last<2).map(p=>{const share=.5*(TG?p.g/TG:0)+.5*(TS?p.s/TS:0);return {p,l:goals*share}})
+  .sort((a,b)=>b.l-a.l).slice(0,5).map(({p,l})=>[p.name,Math.round(100*(1-Math.exp(-l)))+'%',(p.s/p.w).toFixed(1),(p.t/p.w).toFixed(1),(p.a/W).toFixed(2)])}
+
+async function details(m,x,r,box){box.innerHTML='<p class="mut">Loading team and player stats…</p>';
+ try{const k=cur,fb=L[k].fb,ids=[x.home.id,x.away.id];
+  const [up,H,A]=await Promise.all([summary(x.id).catch(()=>({})),recent(m,ids[0],ids[1]),recent(m,ids[1],ids[0])]);
+  if(k!==cur)return;
+  const out=new Set((up.injuries||[]).flatMap(t=>t.injuries||[]).filter(i=>/out|reserve|doubtful|suspen/i.test(i.status)).map(i=>String(i.athlete?.id)));
+  const G=[H,A],S=G.map((g,i)=>teamStats(g,ids[i]));
+  const keys=Object.keys(S[0].own).filter(n=>n in S[1].own);
+  const pr=(i,n)=>((S[i].own[n]+(S[1-i].allowed[n]??S[i].own[n]))/2).toFixed(1);
+  let h='<h3>Projected team stats</h3>'+(keys.length?table(['Stat',x.home.name,x.away.name],keys.map(n=>[n,pr(0,n),pr(1,n)])):'<p class="mut">No team stats available.</p>');
+  [x.home,x.away].forEach((t,i)=>{const own=m.g.filter(y=>y.home.id===t.id||y.away.id===t.id).slice(-10);
+   const pf=avg(own.map(y=>(y.home.id===t.id?y.home:y.away).score));
+   const rows=fb?footballPlayers(G[i],t.id,pf?r.pts[i]/pf:1,out):soccerPlayers(G[i],t.id,r.pts[i]);
+   h+='<h3>'+esc(t.name)+' players</h3>'+(rows.length?table(fb?['Player','Type','Yds','TD','Rec']:['Player','Scores','Shots','On target','Assists'],rows):'<p class="mut">No player data.</p>')});
+  h+='<h3>Previous meetings</h3>'+(r.h2h.length?r.h2h.slice().reverse().map(y=>'<div class="mut">'+esc(`${y.date.toLocaleDateString()}: ${y.home.name} ${y.home.score}, ${y.away.name} ${y.away.score}`)+'</div>').join(''):'<p class="mut">None in the last two years.</p>');
+  box.innerHTML=h}catch(e){box.innerHTML='<p class="mut">Could not load stats. Tap again to retry.</p>';box.dataset.done=''}}
+
+function card(m,x){const k=cur,c=L[k],el=document.createElement('div');el.className='card';let r,open=false;
+ const box=document.createElement('div'),top=document.createElement('div'),btn=document.createElement('button');
+ const pc=v=>Math.round(v*100)+'%';
+ const draw=wx=>{r=predict(m,x,c.fb,c.sd,wx);
+  const win=r.pd>Math.max(r.ph,r.pa)?'Draw':r.ph>r.pa?x.home.name:x.away.name;
+  const row=(t,i,tag)=>`<div class="row"><span>${esc(t.name)} <span class="mut">${tag}</span></span><b>${r.score[i]}</b></div>`;
+  top.innerHTML=`<div class="mut">${esc(x.date.toLocaleString([], {weekday:'short',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}))}${x.week&&c.fb?' · Week '+x.week:''}</div>`+
+   row(x.away,1,'away')+row(x.home,0,x.neutral?'neutral':'home')+
+   `<div class="pick">Pick: ${esc(win)}</div><div class="mut">${esc(x.home.name)} ${pc(r.ph)}${c.fb?'':' · Draw '+pc(r.pd)} · ${esc(x.away.name)} ${pc(r.pa)}</div>`+
+   `<div class="mut">Expected ${c.fb?'points':'goals'}: ${r.pts[1].toFixed(1)} away, ${r.pts[0].toFixed(1)} home${c.fb?` · total ${(r.pts[0]+r.pts[1]).toFixed(1)}`:` · over 2.5: ${pc(r.over)} · both score: ${pc(r.btts)}`}</div>`+
+   `<div class="mut">${x.venue.indoor?'Indoors':wx?`${Math.round(wx.temp)}°F, wind ${Math.round(wx.wind)} mph, rain ${wx.rain} mm`:'No weather applied'}${r.thin?' · Low confidence: little history':''}</div>`};
+ draw(null);btn.textContent='Team and player stats';
+ btn.onclick=()=>{open=!open;box.hidden=!open;if(open&&!box.dataset.done){box.dataset.done=1;details(m,x,r,box)}};
+ el.append(top,btn,box);weather(x).then(w=>{if(w)draw(w)});return el}
+
+async function show(k){cur=k;[...$('tabs').children].forEach(b=>b.className=b.dataset.k===k?'on':'');
+ $('list').innerHTML='';$('status').textContent='Loading two years of results…';
+ try{const d=await load(k);if(k!==cur)return;const c=L[k],now=Date.now(),days=+$('when').value;
+  const m=fit(d.games,c.fb,new Date(now));
+  const up=d.games.filter(x=>x.pre&&x.date>now&&x.date<now+days*DAY);
+  const t=backtest(d.games,c.fb,c.sd);
+  $('status').textContent=(t?`Test on last 60 days: picked ${t.pct}% of ${t.n} results correctly (weather not included); average total off by ${t.err}.`:'Not enough recent games to test accuracy.')+(d.fail?` Warning: ${d.fail} of ${d.total} data requests failed.`:'');
+  if(!up.length)$('list').innerHTML='<p>No scheduled games in this window.</p>';
+  up.forEach(x=>$('list').append(card(m,x)))
+ }catch(e){if(k===cur)$('status').textContent='Could not load data. Check your connection, open this page in a normal browser (not a file preview), then tap the league again.'}}
+
+$('when').innerHTML='<option value="7">Next 7 days</option><option value="14">Next 14 days</option><option value="2">Next 48 hours</option>';
+$('when').onchange=()=>show(cur);
+Object.entries(L).forEach(([k,c])=>{const b=document.createElement('button');b.textContent=c.n;b.dataset.k=k;b.onclick=()=>show(k);$('tabs').append(b)});
+show('nfl');
+</script></body></html>
